@@ -4,6 +4,10 @@
  * team), writes the laid-out document that the editor can open.
  *
  *   node tools/layout-cli.js input.json -o output.json [--keep-lane-order] [--svg out.svg]
+ *   node tools/layout-cli.js --pa "i1 . i2 . ◉" [--context defs.json] [--structured] -o output.json
+ *
+ * --pa builds the diagram from process algebra (PrettyAD parser); without
+ * --structured the smart initial layout places it.
  *
  * If the input already contains coordinates it is restored as-is (use --force
  * to re-layout anyway).
@@ -17,12 +21,16 @@ const { renderSVG } = require('./render-svg.js');
 const args = process.argv.slice(2);
 const flag = f => args.includes(f);
 const val = f => { const i = args.indexOf(f); return i >= 0 ? args[i + 1] : null; };
-const input = args.find((a, i) => !a.startsWith('-') && !['-o', '--svg'].includes(args[i - 1]));
-if (!input) {
-  console.error('usage: layout-cli.js <input.json> [-o out.json] [--svg out.svg] [--keep-lane-order] [--force]');
+const input = args.find((a, i) => !a.startsWith('-') && !['-o', '--svg', '--pa', '--context'].includes(args[i - 1]));
+if (!input && !val('--pa')) {
+  console.error('usage: layout-cli.js <input.json> [-o out.json] [--svg out.svg] [--keep-lane-order] [--force]\n' +
+    '       layout-cli.js --pa "<process algebra>" [--context defs.json] [--structured] [-o out.json] [--svg out.svg]');
   process.exit(1);
 }
-const data = JSON.parse(fs.readFileSync(input, 'utf8'));
+const data = val('--pa')
+  ? require('../public/js/uml-bridge.js').fromProcessAlgebra(val('--pa'),
+    val('--context') ? JSON.parse(fs.readFileSync(val('--context'), 'utf8')) : {}, flag('--structured') ? 'structured' : 'smart')
+  : JSON.parse(fs.readFileSync(input, 'utf8'));
 const opts = { laneOrder: flag('--keep-lane-order') ? 'keep' : 'optimize' };
 let res;
 if (flag('--force')) {

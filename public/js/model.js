@@ -2,15 +2,23 @@
  * Document model: normalisation of input from other teams, persistence
  * (serialise / restore without re-layout) and pure editing operations used
  * by the interactive editor. Works in the browser and in Node.
+ *
+ * This is the ONE representation of an activity diagram in the integrated
+ * editor. Nodes carry the UML kinds and attributes of the PrettyAD symbol
+ * library (pins, object type, state, join specification, ...); edges carry
+ * their UML kind (control / object / interrupt / exception); interruptible
+ * regions, structured nodes and notes are stored alongside.
  */
 (function (root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory(require('./layout-engine.js'));
-  else root.ActivityModel = factory(root.ActivityLayout);
-}(typeof self !== 'undefined' ? self : this, function (AL) {
+  if (typeof module === 'object' && module.exports) module.exports = factory(require('./layout-engine.js'), require('./uml-bridge.js'));
+  else root.ActivityModel = factory(root.ActivityLayout, root.ActivityUML);
+}(typeof self !== 'undefined' ? self : this, function (AL, UML) {
   'use strict';
 
   const FORMAT = 'activity-diagram-layout';
-  const VERSION = 1;
+  const VERSION = 2;
+  const EDGE_KINDS = ['control', 'object', 'interrupt', 'exception'];
+  const REGION_KINDS = ['interruptible', 'structured'];
   const HEADER_H = AL.DEFAULTS.laneHeaderHeight;
   const MIN_LANE_W = 100;
 
@@ -30,7 +38,9 @@
     const warnings = [];
     if (typeof input === 'string') input = JSON.parse(input);
     if (!input || typeof input !== 'object') throw new Error('Diagram must be a JSON object');
-    const src = input.diagram && !input.nodes ? input.diagram : input;
+    let src = input.diagram && !input.nodes ? input.diagram : input;
+    // PrettyAD Diagram Model (static renderer, process algebra): convert first
+    if (UML && UML.isPadModel(src)) src = UML.fromPadModel(src, src.meta);
     const lanesIn = src.lanes || src.swimlanes || src.partitions || [];
     const nodesIn = src.nodes || src.activities || [];
     const edgesIn = src.edges || src.flows || src.transitions || [];
@@ -57,19 +67,29 @@
       const o = Object.assign({}, n);
       o.id = String(pick(o, ['id', 'key', 'name']) ?? ('N' + (i + 1)));
       o.label = String(pick(o, ['label', 'name', 'text', 'title']) ?? '');
-      o.type = AL.normType(pick(o, ['type', 'kind', 'nodeType']));
+      // `kind` is the UML node kind in PrettyAD models, where `type` is the
+      // classifier of an object node ("order : Order")
+      const kind = o.kind, typ = pick(o, ['type', 'nodeType']);
+      if (typeof kind === 'string' && AL.TYPES.includes(kind)) {
+        o.type = kind;
+        if (typ !== undefined && !AL.TYPES.includes(typ) && !o.objectType) o.objectType = String(typ);
+      } else o.type = AL.normType(typ ?? kind);
+      delete o.kind; delete o.nodeType;
+      if (Array.isArray(o.pins) && UML) o.pins = o.pins.map(UML.cleanPin); else delete o.pins;
       if (o.type !== 'action' && o.label === o.id && /^(start|end|initial|final|fork|join|merge)/i.test(o.id)) o.label = '';
       let lane = pick(o, ['lane', 'swimlane', 'laneId', 'partition']);
       delete o.swimlane; delete o.laneId; delete o.partition;
       if (lane && typeof lane === 'object') lane = lane.id;
-      if (lane === undefined) {
+      if (lane === undefined && !lanesIn.length) lane = '__main';
+      else if (lane === undefined) {
         lane = '__unassigned';
         warnings.push(`Node "${o.id}" has no lane; put into "(unassigned)"`);
       }
       lane = String(lane);
       if (!laneIds.has(lane)) {
         laneIds.add(lane);
-        lanes.push({ id: lane, name: lane === '__unassigned' ? '(unassigned)' : lane, order: Infinity, _i: lanes.length });
+        if (lane === '__main') lanes.push({ id: lane, name: '', implicit: true, order: Infinity, _i: lanes.length });
+        else lanes.push({ id: lane, name: lane === '__unassigned' ? '(unassigned)' : lane, order: Infinity, _i: lanes.length });
       }
       o.lane = lane;
       for (const k of ['x', 'y', 'width', 'height']) {
@@ -81,6 +101,24 @@
       nodes.push(o);
     });
 
+    // interruptible regions / structured nodes: membership only, the box follows the members
+    const regions = [];
+    for (const [i, r] of (src.regions || []).entries()) {
+      if (!r || typeof r !== 'object') continue;
+      const id = String(r.id || ('R' + (i + 1)));
+      if (nodeIds.has(id) || regions.some(x => x.id === id)) { warnings.push(`Duplicate region id "${id}" ignored`); continue; }
+      const o = Object.assign({}, r, { id });
+      o.kind = REGION_KINDS.includes(r.kind) ? r.kind : (r.type === 'structured' ? 'structured' : 'interruptible');
+      o.members = (r.members || []).concat(r.children || []).map(String);
+      delete o.children; delete o.type;
+      for (const k of ['x', 'y', 'w', 'h', 'width', 'height']) delete o[k];
+      if (Array.isArray(o.pins) && UML) o.pins = o.pins.map(UML.cleanPin); else delete o.pins;
+      regions.push(o);
+    }
+    const regionIds = new Set(regions.map(r => r.id));
+    for (const r of regions) r.members = r.members.filter(m => nodeIds.has(m) || (regionIds.has(m) && m !== r.id));
+    const endpoint = id => nodeIds.has(id) || regionIds.has(id);
+
     const edges = [];
     const edgeIds = new Set();
     edgesIn.forEach((e, i) => {
@@ -91,7 +129,7 @@
       if (o.from && typeof o.from === 'object') o.from = o.from.id;
       if (o.to && typeof o.to === 'object') o.to = o.to.id;
       o.from = String(o.from); o.to = String(o.to);
-      if (!nodeIds.has(o.from) || !nodeIds.has(o.to)) {
+      if (!endpoint(o.from) || !endpoint(o.to)) {
         warnings.push(`Edge ${o.id || i + 1} (${o.from} → ${o.to}) refers to an unknown node and was dropped`);
         return;
       }
@@ -99,20 +137,47 @@
       while (edgeIds.has(id)) id += '_';
       edgeIds.add(id);
       o.id = id;
-      const label = pick(o, ['label', 'guard', 'name']);
-      if (label !== undefined && label !== '') o.label = String(label); else delete o.label;
+      // label = guard (drawn at the source end); name = exception type / interrupt name
+      const guard = pick(o, ['guard', 'label']);
+      const name = o.guard !== undefined && o.label !== undefined && o.label !== o.guard ? o.label : o.name;
+      if (guard !== undefined && guard !== '') o.label = String(guard); else delete o.label;
+      if (name !== undefined && name !== '' && String(name) !== o.label) o.name = String(name); else delete o.name;
       delete o.guard;
+      const kind = String(o.kind || (EDGE_KINDS.includes(o.type) ? o.type : '') || 'control');
+      o.kind = EDGE_KINDS.includes(kind) ? kind : 'control';
+      delete o.type;
       const wps = pick(o, ['waypoints', 'points', 'bendpoints']);
       delete o.points; delete o.bendpoints;
       o.waypoints = Array.isArray(wps) ? wps.map(p => Array.isArray(p) ? { x: +p[0], y: +p[1] } : { x: +p.x, y: +p.y })
         .filter(p => Number.isFinite(p.x) && Number.isFinite(p.y)) : [];
+      if (Array.isArray(wps) && pick(e, ['points']) && o.waypoints.length >= 2 && !e.waypoints) {
+        // a full polyline (endpoints included) was given
+        o.waypoints = o.waypoints.slice(1, -1);
+      }
       o.manual = !!o.manual;
       edges.push(o);
     });
 
+    const notes = [];
+    for (const [i, q] of (src.notes || src.comments || []).entries()) {
+      if (!q) continue;
+      const o = typeof q === 'string' ? { text: q } : Object.assign({}, q);
+      o.id = String(o.id || ('Q' + (i + 1)));
+      while (nodeIds.has(o.id) || regionIds.has(o.id) || notes.some(x => x.id === o.id)) o.id += '_';
+      o.text = String(pick(o, ['text', 'body', 'label']) ?? '');
+      delete o.body; delete o.label;
+      if (o.attachTo != null) o.attachTo = String(o.attachTo);
+      if (o.attachTo && !endpoint(o.attachTo)) delete o.attachTo;
+      for (const k of ['x', 'y', 'width', 'height']) {
+        const v = num(o[k]);
+        if (Number.isFinite(v)) o[k] = v; else delete o[k];
+      }
+      notes.push(o);
+    }
+
     lanes.sort((a, b) => (a.order - b.order) || (a._i - b._i));
     lanes.forEach((l, i) => { l.order = i; delete l._i; });
-    const doc = { lanes, nodes, edges, meta: Object.assign({}, src.meta || {}) };
+    const doc = { lanes, nodes, regions, edges, notes, meta: Object.assign({}, src.meta || {}) };
     if (input.name && !doc.meta.name) doc.meta.name = input.name;
     if (input.title && !doc.meta.title) doc.meta.title = input.title;
     return { doc, warnings };
@@ -125,13 +190,24 @@
   // ============================================================ geometry --
   function sortedLanes(doc) { return doc.lanes.slice().sort((a, b) => a.order - b.order); }
 
+  function ensureCollections(doc) {
+    if (!Array.isArray(doc.regions)) doc.regions = [];
+    if (!Array.isArray(doc.notes)) doc.notes = [];
+    if (!doc.meta) doc.meta = {};
+    return doc;
+  }
+  /** A diagram without swimlanes has one implicit lane that is not drawn. */
+  function isImplicit(doc) { return doc.lanes.length === 1 && !!doc.lanes[0].implicit; }
+
   /** Recomputes lane x from order + width (lanes are contiguous, starting at x = 0). */
   function syncLanes(doc) {
+    ensureCollections(doc);
     const lanes = sortedLanes(doc);
     let x = 0;
     lanes.forEach((l, i) => {
       l.order = i;
       if (!(l.width > 0)) l.width = AL.DEFAULTS.minLaneWidth;
+      if (l.implicit && lanes.length === 1) l.width = Math.max(AL.DEFAULTS.minLaneWidth * 2, Math.ceil(contentRight(doc) + 60));
       l.x = x; x += l.width;
     });
     doc.lanes = lanes;
@@ -143,7 +219,37 @@
     let maxY = HEADER_H + 200;
     for (const n of doc.nodes) maxY = Math.max(maxY, n.y + n.height + AL.DEFAULTS.bottomMargin);
     for (const e of doc.edges) for (const p of e.waypoints || []) maxY = Math.max(maxY, p.y + AL.DEFAULTS.bottomMargin);
+    for (const q of doc.notes || []) if (Number.isFinite(q.y)) maxY = Math.max(maxY, q.y + q.height + AL.DEFAULTS.bottomMargin);
+    for (const r of doc.regions || []) { const b = UML.regionBox(doc, r); if (b) maxY = Math.max(maxY, b.y + b.height + AL.DEFAULTS.bottomMargin); }
     return Math.ceil(maxY);
+  }
+  function contentRight(doc) {
+    let maxX = 0;
+    for (const n of doc.nodes) if (Number.isFinite(n.x)) maxX = Math.max(maxX, UML.extentBox(n).x + UML.extentBox(n).width);
+    for (const e of doc.edges) for (const p of e.waypoints || []) maxX = Math.max(maxX, p.x);
+    for (const q of doc.notes || []) if (Number.isFinite(q.x)) maxX = Math.max(maxX, q.x + q.width);
+    return maxX;
+  }
+  /** Node, or region used as an edge endpoint (structured node). */
+  function shapeById(doc, id) { return UML.shapeById(doc, id); }
+  function regionById(doc, id) { return (doc.regions || []).find(r => r.id === id); }
+  function noteById(doc, id) { return (doc.notes || []).find(q => q.id === id); }
+  /** Regions that contain the node, directly or through nested regions. */
+  function regionsOf(doc, nodeId) {
+    const out = [];
+    let frontier = [nodeId];
+    while (frontier.length) {
+      const next = [];
+      for (const r of doc.regions || []) if (!out.includes(r.id) && r.members.some(m => frontier.includes(m))) { out.push(r.id); next.push(r.id); }
+      frontier = next;
+    }
+    return out;
+  }
+  /** Ports of an edge, with pins resolved freshly from the owner's pin list. */
+  function edgePorts(doc, edge, s, t) {
+    const sp = edge.sourcePin ? UML.pinPort(s, edge.sourcePin) : null;
+    const tp = edge.targetPin ? UML.pinPort(t, edge.targetPin) : null;
+    return [sp || edge.sourcePort, tp || edge.targetPort];
   }
   function laneById(doc, id) { return doc.lanes.find(l => l.id === id); }
   function nodeById(doc, id) { return doc.nodes.find(n => n.id === id); }
@@ -154,9 +260,15 @@
     return x < lanes[0].x ? lanes[0] : lanes[lanes.length - 1];
   }
   function edgePoints(doc, edge) {
-    const s = nodeById(doc, edge.from), t = nodeById(doc, edge.to);
+    const s = shapeById(doc, edge.from), t = shapeById(doc, edge.to);
     if (!s || !t) return [];
-    return AL.edgePolyline(edge, s, t);
+    const [sp, tp] = edgePorts(doc, edge, s, t);
+    return AL.edgePolyline(Object.assign({}, edge, { sourcePort: sp, targetPort: tp }), s, t);
+  }
+  /** PrettyAD Diagram Model of the document (what the canvas and the export draw). */
+  function toDrawing(doc, opts) {
+    syncLanes(doc);
+    return UML.toPadModel(doc, e => edgePoints(doc, e), opts);
   }
 
   // ===================================================== load / save ------
@@ -174,33 +286,137 @@
       doc.nodes.forEach(n => {
         if (!(n.width > 0 && n.height > 0)) Object.assign(n, AL.nodeSize(n, true));
       });
+      syncLanes(doc);
       doc.edges.forEach(e => {
         if (!e.sourcePort || !e.targetPort) routeEdge(doc, e);
       });
+      placeNotes(doc, false);
       syncLanes(doc);
     } else if (doc.nodes.some(n => Number.isFinite(n.x) && Number.isFinite(n.y))) {
       mode = 'partial';
       syncLanes(doc);
       placeMissing(doc);
+      placeNotes(doc, false);
     } else {
       mode = 'auto';
-      const laid = AL.layout(doc, layoutOptions);
-      Object.assign(doc, { lanes: laid.lanes, nodes: laid.nodes, edges: laid.edges });
-      doc.meta.lastAutoLayout = laid.layout;
-      doc.meta.layoutState = 'auto';
-      syncLanes(doc);
+      smartLayout(doc, layoutOptions);
     }
     if (mode === 'restored') doc.meta.layoutState = doc.meta.layoutState || 'restored';
+    if (doc.meta.importWarnings) { warnings.push(...doc.meta.importWarnings); delete doc.meta.importWarnings; }
     return { doc, mode, warnings };
   }
 
-  /** Applies the smart layout to an existing document (keeps ids and extra fields). */
-  function autoLayout(doc, layoutOptions) {
-    const laid = AL.layout({ lanes: sortedLanes(doc), nodes: doc.nodes, edges: doc.edges }, layoutOptions);
-    doc.lanes = laid.lanes; doc.nodes = laid.nodes; doc.edges = laid.edges;
+  /**
+   * Smart initial placement (swimlane-aware Sugiyama) for any document.
+   * Edges that start or end at a structured node are laid out through one of
+   * its member nodes, then routed to the region's outline; pin edges are
+   * routed to their pins; notes are put next to what they annotate.
+   */
+  function smartLayout(doc, layoutOptions) {
+    ensureCollections(doc);
+    const nodeIds = new Set(doc.nodes.map(n => n.id));
+    const member = (id, last, seen) => {
+      if (nodeIds.has(id)) return id;
+      const r = regionById(doc, id);
+      if (!r || (seen = seen || new Set()).has(id)) return null;
+      seen.add(id);
+      const list = last ? r.members.slice().reverse() : r.members;
+      for (const m of list) { const v = member(m, last, seen); if (v) return v; }
+      return null;
+    };
+    const special = new Set();
+    const edges = [];
+    for (const e of doc.edges) {
+      if (nodeIds.has(e.from) && nodeIds.has(e.to) && !e.sourcePin && !e.targetPin) { edges.push(e); continue; }
+      special.add(e.id);
+      const from = member(e.from, true), to = member(e.to, false);
+      if (from && to) edges.push(Object.assign({}, e, { from, to }));
+    }
+    const opts = Object.assign({}, layoutOptions, { nodeMargin: n => UML.layoutMargin(n, regionsOf(doc, n.id).length) });
+    const laid = AL.layout({ lanes: sortedLanes(doc), nodes: doc.nodes, edges }, opts);
+    const laidEdges = new Map(laid.edges.map(e => [e.id, e]));
+    doc.lanes = laid.lanes;
+    doc.nodes = laid.nodes;
+    doc.edges = doc.edges.map(e => special.has(e.id) ? Object.assign({}, e) : (laidEdges.get(e.id) || e));
+    syncLanes(doc);
+    for (const id of clearRegions(doc)) for (const e of doc.edges) if (e.from === id || e.to === id) special.add(e.id);
+    for (const e of doc.edges) if (special.has(e.id)) resetEdge(doc, e);
+    placeNotes(doc, true);
     doc.meta = Object.assign({}, doc.meta, { lastAutoLayout: laid.layout, layoutState: 'auto' });
     syncLanes(doc);
     return laid.layout;
+  }
+
+  /**
+   * The layered layout does not know regions, so a node that is not a member
+   * can end up inside a region's rectangle (e.g. an interrupt handler placed
+   * between the members). Such a node, and every non-member below it, moves
+   * down under the region. Returns the ids of the moved nodes.
+   */
+  function clearRegions(doc) {
+    const moved = new Set();
+    const inter = (p, q) => p.x < q.x + q.width && q.x < p.x + p.width && p.y < q.y + q.height && q.y < p.y + p.height;
+    for (let pass = 0; pass < 8; pass++) {
+      let changed = false;
+      for (const r of doc.regions || []) {
+        const box = UML.regionBox(doc, r);
+        if (!box) continue;
+        const inside = new Set(doc.nodes.filter(n => regionsOf(doc, n.id).includes(r.id)).map(n => n.id));
+        const intruders = doc.nodes.filter(n => !inside.has(n.id) && inter(box, UML.extentBox(n)));
+        if (!intruders.length) continue;
+        const shift = (from, dy, keep) => {
+          for (const n of doc.nodes) if (!keep(n) && n.y >= from - 0.5) { n.y += dy; moved.add(n.id); }
+          for (const e of doc.edges) for (const p of e.waypoints || []) if (p.y >= from - 0.5) p.y += dy;
+        };
+        // 1. sideways, when the node's lane has room next to the region
+        const GAP = 24;
+        const blocked = (n, x) => {
+          const ext = UML.extentBox(n), dx = x - n.x;
+          const me = { x: ext.x + dx - 10, y: ext.y - 10, width: ext.width + 20, height: ext.height + 20 };
+          const lane = laneById(doc, n.lane);
+          if (lane && !lane.implicit && (x < lane.x + 4 || x + n.width > lane.x + lane.width - 4)) return true;
+          if (isImplicit(doc) && x < 4) return true;
+          if (doc.nodes.some(o => o !== n && inter(me, UML.extentBox(o)))) return true;
+          return (doc.regions || []).some(q => { const bb = UML.regionBox(doc, q); return bb && !regionsOf(doc, n.id).includes(q.id) && inter(me, bb); });
+        };
+        const rest = [];
+        for (const n of intruders) {
+          const ext = UML.extentBox(n);
+          const left = box.x - GAP - (ext.x + ext.width - n.x), right = box.x + box.width + GAP + (n.x - ext.x);
+          const cx = n.x + n.width / 2, bc = box.x + box.width / 2;
+          const order = cx < bc ? [left, right] : [right, left];
+          const x = order.find(v => !blocked(n, v));
+          if (x === undefined) { rest.push(n); continue; }
+          n.x = x; moved.add(n.id);
+        }
+        // 2. otherwise the node and everything below it move under the region
+        if (rest.length) {
+          const top = Math.min(...rest.map(n => n.y));
+          shift(top, box.y + box.height + AL.DEFAULTS.layerGap / 2 - top, n => inside.has(n.id));
+        }
+        changed = true;
+      }
+      if (!changed) break;
+    }
+    return moved;
+  }
+
+  /** Applies the smart layout to an existing document (keeps ids and extra fields). */
+  function autoLayout(doc, layoutOptions) { return smartLayout(doc, layoutOptions); }
+
+  /** Puts notes without a position (or all notes, with `all`) next to what they annotate. */
+  function placeNotes(doc, all) {
+    for (const q of doc.notes || []) {
+      if (!(q.width > 0 && q.height > 0)) Object.assign(q, UML.noteSize(q.text));
+      if (!all && Number.isFinite(q.x) && Number.isFinite(q.y)) continue;
+      const target = q.attachTo ? shapeById(doc, q.attachTo) : null;
+      if (target) {
+        const box = target.type === 'region' ? target : UML.extentBox(target);
+        q.x = box.x + box.width + 36; q.y = Math.max(HEADER_H + 6, box.y - q.height - 8);
+      } else {
+        q.x = contentRight(doc) + 30; q.y = HEADER_H + 20;
+      }
+    }
   }
 
   /**
@@ -216,6 +432,8 @@
       lanes: sortedLanes(doc),
       nodes: doc.nodes,
       edges: doc.edges.map(e => Object.assign({}, e, { waypoints: e.waypoints || [], manual: !!e.manual })),
+      regions: doc.regions || [],
+      notes: doc.notes || [],
     });
   }
 
@@ -223,11 +441,21 @@
   function obstaclesFor(doc) { return doc.nodes; }
   /** Automatic (obstacle-avoiding) route for one edge. */
   function routeEdge(doc, edge) {
-    const s = nodeById(doc, edge.from), t = nodeById(doc, edge.to);
+    const s = shapeById(doc, edge.from), t = shapeById(doc, edge.to);
     if (!s || !t) return edge;
-    const r = AL.routeEdge(s, t, obstaclesFor(doc), {
-      selfLoop: s === t, sourcePort: edge.sourcePort, targetPort: edge.targetPort,
-    });
+    const opts = { selfLoop: edge.from === edge.to, sourcePort: edge.sourcePort, targetPort: edge.targetPort };
+    const sp = edge.sourcePin ? UML.pinPort(s, edge.sourcePin) : null;
+    const tp = edge.targetPin ? UML.pinPort(t, edge.targetPin) : null;
+    if (sp || tp) {
+      const [a, b] = AL.choosePorts(s, t, edge.sourcePort, edge.targetPort);
+      opts.ports = [sp || a, tp || b];
+      opts.selfLoop = false;
+    }
+    // members of a region that is an endpoint are inside it: not obstacles for this edge
+    const inside = new Set();
+    for (const id of [edge.from, edge.to]) if (regionById(doc, id)) for (const n of doc.nodes) if (regionsOf(doc, n.id).includes(id)) inside.add(n.id);
+    const obstacles = inside.size ? obstaclesFor(doc).filter(n => !inside.has(n.id)) : obstaclesFor(doc);
+    const r = AL.routeEdge(s, t, obstacles, opts);
     edge.sourcePort = r.sourcePort; edge.targetPort = r.targetPort; edge.waypoints = r.waypoints;
     return edge;
   }
@@ -239,19 +467,22 @@
    *    to the moved end follows, so the user's path is preserved.
    */
   function updateEdgesForNode(doc, nodeId) {
+    const ends = new Set([nodeId].concat(regionsOf(doc, nodeId)));
     for (const e of doc.edges) {
-      if (e.from !== nodeId && e.to !== nodeId) continue;
+      if (!ends.has(e.from) && !ends.has(e.to)) continue;
       if (!e.manual || !e.waypoints || !e.waypoints.length || e.from === e.to) { routeEdge(doc, e); continue; }
-      const s = nodeById(doc, e.from), t = nodeById(doc, e.to);
+      const s = shapeById(doc, e.from), t = shapeById(doc, e.to);
+      if (!s || !t) continue;
+      const [sp, tp] = edgePorts(doc, e, s, t);
       const wps = e.waypoints;
-      if (e.from === nodeId) {
-        const a = AL.portPoint(s, e.sourcePort);
-        const side = (e.sourcePort || {}).side || 'bottom';
+      if (ends.has(e.from)) {
+        const a = AL.portPoint(s, sp);
+        const side = (sp || {}).side || 'bottom';
         if (side === 'left' || side === 'right') wps[0].y = a.y; else wps[0].x = a.x;
       }
-      if (e.to === nodeId) {
-        const b = AL.portPoint(t, e.targetPort);
-        const side = (e.targetPort || {}).side || 'top';
+      if (ends.has(e.to)) {
+        const b = AL.portPoint(t, tp);
+        const side = (tp || {}).side || 'top';
         const last = wps[wps.length - 1];
         if (side === 'left' || side === 'right') last.y = b.y; else last.x = b.x;
       }
@@ -263,10 +494,11 @@
     const n = nodeById(doc, id);
     if (!n) return null;
     n.x = Math.round(x); n.y = Math.round(Math.max(HEADER_H + 4, y));
-    const lane = laneAtX(doc, n.x + n.width / 2);
+    if (isImplicit(doc)) n.x = Math.max(4, n.x);
+    const lane = isImplicit(doc) ? doc.lanes[0] : laneAtX(doc, n.x + n.width / 2);
     if (lane) {
       n.lane = lane.id;
-      if (!(opts && opts.free)) {
+      if (!(opts && opts.free) && !lane.implicit) {
         // keep the node inside its lane
         const lo = lane.x + 4, hi = lane.x + lane.width - 4 - n.width;
         n.x = hi < lo ? lane.x + (lane.width - n.width) / 2 : Math.min(Math.max(n.x, lo), hi);
@@ -294,6 +526,11 @@
       n.x += map(cx) - cx;
     }
     for (const e of doc.edges) for (const p of e.waypoints || []) p.x = map(p.x);
+    for (const q of doc.notes || []) {
+      if (!Number.isFinite(q.x)) continue;
+      const cx = q.x + q.width / 2;
+      q.x += map(cx) - cx;
+    }
   }
 
   /** Reorders lanes; nodes and edge waypoints move together with their lane. */
@@ -343,6 +580,7 @@
       if (p.x >= right) p.x += delta;
       else if (p.x > lane.x + width && p.x < right) p.x = lane.x + width - 2;
     }
+    for (const q of doc.notes || []) if (q.x + q.width / 2 >= right) q.x += delta;
   }
 
   let seq = 0;
@@ -352,17 +590,39 @@
     return id;
   }
 
+  function allIds(doc) {
+    return new Set([].concat(doc.nodes.map(n => n.id), doc.edges.map(e => e.id), (doc.regions || []).map(r => r.id),
+      (doc.notes || []).map(q => q.id), doc.lanes.map(l => l.id)));
+  }
   function addLane(doc, name) {
     syncLanes(doc);
-    const id = uniqueId('L', new Set(doc.lanes.map(l => l.id)));
+    const id = uniqueId('L', allIds(doc));
+    if (isImplicit(doc)) {
+      // the first explicit lane: the implicit lane becomes a visible lane
+      const l = doc.lanes[0];
+      l.implicit = false; l.name = name || 'Lane 1';
+      return l;
+    }
     doc.lanes.push({ id, name: name || 'New lane', order: doc.lanes.length, width: AL.DEFAULTS.minLaneWidth });
     syncLanes(doc);
     return laneById(doc, id);
   }
-  function deleteLane(doc, id) {
-    const removed = new Set(doc.nodes.filter(n => n.lane === id).map(n => n.id));
+  /** Removes nodes and everything that depends on them (edges, empty regions, note anchors). */
+  function removeNodes(doc, ids) {
+    const removed = new Set(ids);
     doc.nodes = doc.nodes.filter(n => !removed.has(n.id));
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const r of doc.regions || []) r.members = r.members.filter(m => !removed.has(m));
+      for (const r of doc.regions || []) if (!r.members.length && !removed.has(r.id)) { removed.add(r.id); changed = true; }
+      doc.regions = (doc.regions || []).filter(r => !removed.has(r.id));
+    }
     doc.edges = doc.edges.filter(e => !removed.has(e.from) && !removed.has(e.to));
+    for (const q of doc.notes || []) if (removed.has(q.attachTo)) delete q.attachTo;
+  }
+  function deleteLane(doc, id) {
+    removeNodes(doc, doc.nodes.filter(n => n.lane === id).map(n => n.id));
     syncLanes(doc);
     const before = doc.lanes.map(l => ({ id: l.id, x: l.x, width: l.width }));
     doc.lanes = doc.lanes.filter(l => l.id !== id);
@@ -371,7 +631,7 @@
   }
 
   function addNode(doc, props) {
-    const id = props.id || uniqueId('N', new Set(doc.nodes.map(n => n.id)));
+    const id = props.id || uniqueId('N', allIds(doc));
     const node = Object.assign({ id, label: 'New activity', type: 'action' }, props, { id });
     node.type = AL.normType(node.type);
     Object.assign(node, AL.nodeSize(node, true));
@@ -389,7 +649,7 @@
     const cx = n.x + n.width / 2, cy = n.y + n.height / 2;
     Object.assign(n, props);
     if ('type' in props) n.type = AL.normType(n.type);
-    if ('label' in props || 'type' in props) {
+    if (['label', 'type', 'objectType', 'state', 'keyword', 'orientation'].some(k => k in props)) {
       Object.assign(n, AL.nodeSize(n, true));
       n.x = cx - n.width / 2; n.y = cy - n.height / 2;
     }
@@ -400,13 +660,10 @@
     updateEdgesForNode(doc, id);
     return n;
   }
-  function deleteNode(doc, id) {
-    doc.nodes = doc.nodes.filter(n => n.id !== id);
-    doc.edges = doc.edges.filter(e => e.from !== id && e.to !== id);
-  }
+  function deleteNode(doc, id) { removeNodes(doc, [id]); }
   function addEdge(doc, from, to, props) {
-    const id = (props && props.id) || uniqueId('E', new Set(doc.edges.map(e => e.id)));
-    const edge = Object.assign({ id, from, to, waypoints: [], manual: false }, props || {}, { id });
+    const id = (props && props.id) || uniqueId('E', allIds(doc));
+    const edge = Object.assign({ id, from, to, kind: 'control', waypoints: [], manual: false }, props || {}, { id });
     doc.edges.push(edge);
     routeEdge(doc, edge);
     return edge;
@@ -445,8 +702,7 @@
    * attached while the segment moves. Returns {pts, a, b, axis}.
    */
   function beginSegmentDrag(doc, edge, index) {
-    const s = nodeById(doc, edge.from), t = nodeById(doc, edge.to);
-    const pts = AL.edgePolyline(edge, s, t).map(p => ({ x: p.x, y: p.y }));
+    const pts = edgePoints(doc, edge).map(p => ({ x: p.x, y: p.y }));
     if (index < 0 || index >= pts.length - 1) return null;
     const horizontal = Math.abs(pts[index].y - pts[index + 1].y) < 0.5;
     const axis = horizontal ? 'y' : 'x';
@@ -489,8 +745,95 @@
     routeEdge(doc, edge);
   }
 
+  // ========================================================= pins --------
+  /** Replaces the pins of a node; edges that used a removed pin fall back to the outline. */
+  function setPins(doc, nodeId, pins) {
+    const n = nodeById(doc, nodeId);
+    if (!n) return;
+    const taken = new Set();
+    n.pins = (pins || []).map((p, i) => {
+      const pin = UML.cleanPin(Object.assign({}, p, { id: p.id || `${nodeId}.${p.dir === 'out' ? 'out' : 'in'}.${p.name || i + 1}` }), i);
+      while (taken.has(pin.id)) pin.id += '_';
+      taken.add(pin.id);
+      return pin;
+    });
+    if (!n.pins.length) delete n.pins;
+    const ids = new Set((n.pins || []).map(p => p.id));
+    for (const e of doc.edges) {
+      if (e.from === nodeId && e.sourcePin && !ids.has(e.sourcePin)) delete e.sourcePin;
+      if (e.to === nodeId && e.targetPin && !ids.has(e.targetPin)) delete e.targetPin;
+    }
+    updateEdgesForNode(doc, nodeId);
+  }
+
+  // ===================================================== regions --------
+  function addRegion(doc, props) {
+    ensureCollections(doc);
+    const r = Object.assign({ kind: 'interruptible', members: [] }, props || {});
+    r.id = r.id || uniqueId('R', allIds(doc));
+    r.kind = REGION_KINDS.includes(r.kind) ? r.kind : 'interruptible';
+    if (r.kind === 'structured' && r.label == null) r.label = '«structured»';
+    doc.regions.push(r);
+    for (const m of r.members) updateEdgesForNode(doc, m);
+    return r;
+  }
+  function updateRegion(doc, id, props) {
+    const r = regionById(doc, id);
+    if (!r) return null;
+    Object.assign(r, props);
+    if (!REGION_KINDS.includes(r.kind)) r.kind = 'interruptible';
+    if (!r.label) delete r.label;
+    for (const e of doc.edges) if (e.from === id || e.to === id) routeEdge(doc, e);
+    return r;
+  }
+  /** Puts a node into a region (or takes it out with regionId = null). */
+  function setNodeRegion(doc, nodeId, regionId) {
+    for (const r of doc.regions || []) r.members = r.members.filter(m => m !== nodeId);
+    const r = regionId && regionById(doc, regionId);
+    if (r) r.members.push(nodeId);
+    const empty = (doc.regions || []).filter(x => !x.members.length).map(x => x.id);
+    if (empty.length) removeNodes(doc, empty);
+    updateEdgesForNode(doc, nodeId);
+    for (const e of doc.edges) if (regionById(doc, e.from) || regionById(doc, e.to)) routeEdge(doc, e);
+  }
+  function deleteRegion(doc, id) {
+    // the members stay; edges that used the region as a structured node are removed
+    doc.edges = doc.edges.filter(e => e.from !== id && e.to !== id);
+    doc.regions = (doc.regions || []).filter(r => r.id !== id);
+    for (const r of doc.regions) r.members = r.members.filter(m => m !== id);
+    for (const q of doc.notes || []) if (q.attachTo === id) delete q.attachTo;
+  }
+
+  // ======================================================= notes ---------
+  function addNote(doc, props) {
+    ensureCollections(doc);
+    const q = Object.assign({ text: 'Note' }, props || {});
+    q.id = q.id || uniqueId('Q', allIds(doc));
+    Object.assign(q, UML.noteSize(q.text));
+    if (!Number.isFinite(q.x) || !Number.isFinite(q.y)) { delete q.x; delete q.y; doc.notes.push(q); placeNotes(doc, false); }
+    else doc.notes.push(q);
+    return q;
+  }
+  function moveNote(doc, id, x, y) {
+    const q = noteById(doc, id);
+    if (!q) return null;
+    q.x = Math.round(isImplicit(doc) ? Math.max(4, x) : x); q.y = Math.round(Math.max(HEADER_H + 4, y));
+    return q;
+  }
+  function updateNote(doc, id, props) {
+    const q = noteById(doc, id);
+    if (!q) return null;
+    Object.assign(q, props);
+    if (!q.attachTo) delete q.attachTo;
+    if ('text' in props) Object.assign(q, UML.noteSize(q.text));
+    return q;
+  }
+  function deleteNote(doc, id) { doc.notes = (doc.notes || []).filter(q => q.id !== id); }
+
   return {
-    FORMAT, VERSION, normalize, hasLayout, prepare, autoLayout, serialize, syncLanes, sortedLanes,
+    FORMAT, VERSION, EDGE_KINDS, REGION_KINDS, normalize, isImplicit, shapeById, regionById, noteById, regionsOf, toDrawing,
+    smartLayout, placeNotes, setPins, addRegion, updateRegion, setNodeRegion, deleteRegion, removeNodes,
+    addNote, moveNote, updateNote, deleteNote, contentRight, hasLayout, prepare, autoLayout, serialize, syncLanes, sortedLanes,
     contentHeight, laneById, nodeById, laneAtX, edgePoints, routeEdge, updateEdgesForNode,
     moveNode, reorderLanes, moveLane, resizeLane, minLaneWidth, addLane, deleteLane,
     addNode, updateNode, deleteNode, addEdge, deleteEdge, placeMissing,

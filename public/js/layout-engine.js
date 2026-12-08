@@ -24,7 +24,7 @@
   'use strict';
 
   const DEFAULTS = {
-    laneHeaderHeight: 44,
+    laneHeaderHeight: 30,
     topMargin: 28,
     bottomMargin: 40,
     lanePadding: 26,
@@ -79,31 +79,58 @@
   }
 
   // ----------------------------------------------------------- node types --
+  /*
+   * Node types are the UML activity-node kinds of the PrettyAD symbol library
+   * (public/js/pad/symbols.js). Older documents and other teams' data use other
+   * names; they are mapped here.
+   */
+  const TYPES = ['action', 'call', 'accept', 'acceptTime', 'send', 'raise', 'object', 'centralBuffer', 'dataStore',
+    'initial', 'activityFinal', 'flowFinal', 'connector', 'decision', 'merge', 'fork', 'join'];
   const TYPE_ALIASES = {
     start: 'initial', initial: 'initial', initialnode: 'initial',
-    end: 'final', final: 'final', activityfinal: 'final', flowfinal: 'final', finalnode: 'final',
-    decision: 'decision', branch: 'decision', choice: 'decision',
-    merge: 'merge', fork: 'fork', join: 'join', sync: 'fork', synchronization: 'fork',
+    end: 'activityFinal', final: 'activityFinal', activityfinal: 'activityFinal', finalnode: 'activityFinal',
+    activityfinalnode: 'activityFinal', flowfinal: 'flowFinal', flowfinalnode: 'flowFinal',
+    decision: 'decision', branch: 'decision', choice: 'decision', decisionnode: 'decision',
+    merge: 'merge', mergenode: 'merge', fork: 'fork', forknode: 'fork', join: 'join', joinnode: 'join',
+    sync: 'fork', synchronization: 'fork',
+    action: 'action', activity: 'action', opaqueaction: 'action',
+    call: 'call', callbehavior: 'call', callbehavioraction: 'call', callaction: 'call',
+    accept: 'accept', acceptevent: 'accept', accepteventaction: 'accept', receive: 'accept', receivesignal: 'accept',
+    accepttime: 'acceptTime', timeevent: 'acceptTime', accepttimeevent: 'acceptTime', timer: 'acceptTime',
+    send: 'send', sendsignal: 'send', sendsignalaction: 'send', signal: 'send',
+    raise: 'raise', raiseexception: 'raise', raiseexceptionaction: 'raise',
+    object: 'object', objectnode: 'object', centralbuffer: 'centralBuffer', centralbuffernode: 'centralBuffer',
+    datastore: 'dataStore', datastorenode: 'dataStore', connector: 'connector', continuation: 'connector',
   };
   function normType(t) {
     const k = String(t || 'action').toLowerCase().replace(/[\s_-]/g, '');
     return TYPE_ALIASES[k] || 'action';
   }
+  /** Outline class used for ports: 'circle' | 'diamond' | 'bar' | 'rect'. */
   function shapeOf(type) {
+    if (type === 'region') return 'rect';
     type = normType(type);
-    if (type === 'initial' || type === 'final') return 'circle';
+    if (type === 'initial' || type === 'activityFinal' || type === 'flowFinal' || type === 'connector') return 'circle';
     if (type === 'decision' || type === 'merge') return 'diamond';
     if (type === 'fork' || type === 'join') return 'bar';
     return 'rect';
   }
+  /*
+   * Node sizes come from the UML symbol library when it is loaded (uml-bridge.js
+   * installs it with setNodeSizer), so the layout reserves exactly the space the
+   * drawn symbol needs. The fallback keeps the engine usable on its own.
+   */
+  let sizer = null;
+  function setNodeSizer(fn) { sizer = typeof fn === 'function' ? fn : null; }
   /** Default size of a node, derived from its type and label. */
   function nodeSize(node, ignoreStored) {
     if (!ignoreStored && node && node.width > 0 && node.height > 0) {
       return { width: +node.width, height: +node.height };
     }
+    if (sizer) return sizer(Object.assign({}, node, { type: normType(node && node.type) }));
     switch (normType(node && node.type)) {
       case 'initial': return { width: 30, height: 30 };
-      case 'final': return { width: 34, height: 34 };
+      case 'activityFinal': case 'flowFinal': case 'connector': return { width: 34, height: 34 };
       case 'decision': case 'merge': return { width: 56, height: 56 };
       case 'fork': case 'join': return { width: 120, height: 10 };
       default: {
@@ -120,17 +147,31 @@
   // ------------------------------------------------------------- geometry --
   function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-  /** Absolute coordinate of a port. node = {x,y,width,height,type} (x,y = top-left). */
+  /**
+   * Absolute coordinate of a port. node = {x,y,width,height,type} (x,y = top-left).
+   * port = {side, ratio, out?}: `out` moves the point outwards along the side's
+   * normal (used for pins, which sit outside the node outline).
+   */
+  const NOTCH = 14;   // AcceptEventAction / SendSignalAction notch depth (symbols.js)
   function portPoint(n, port) {
     const side = (port && port.side) || 'bottom';
     let r = port && Number.isFinite(port.ratio) ? port.ratio : 0.5;
-    if (shapeOf(n.type) !== 'rect' && shapeOf(n.type) !== 'bar') r = 0.5;
-    if (shapeOf(n.type) === 'bar' && (side === 'left' || side === 'right')) r = 0.5;
+    const shape = shapeOf(n.type);
+    if (shape !== 'rect' && shape !== 'bar') r = 0.5;
+    if (shape === 'bar' && (side === 'left' || side === 'right')) r = 0.5;
+    const out = port && port.out > 0 ? port.out : 0;
     switch (side) {
-      case 'top': return { x: n.x + r * n.width, y: n.y };
-      case 'left': return { x: n.x, y: n.y + r * n.height };
-      case 'right': return { x: n.x + n.width, y: n.y + r * n.height };
-      default: return { x: n.x + r * n.width, y: n.y + n.height };
+      case 'top': return { x: n.x + r * n.width, y: n.y - out };
+      case 'left': {
+        // the arrow tip touches the notch of an AcceptEventAction
+        const inset = n.type === 'accept' && !out ? NOTCH * (1 - Math.abs(2 * r - 1)) : 0;
+        return { x: n.x + inset - out, y: n.y + r * n.height };
+      }
+      case 'right': {
+        const inset = n.type === 'send' && !out ? NOTCH * Math.abs(2 * r - 1) : 0;
+        return { x: n.x + n.width - inset + out, y: n.y + r * n.height };
+      }
+      default: return { x: n.x + r * n.width, y: n.y + n.height + out };
     }
   }
   const NORMALS = { top: { x: 0, y: -1 }, bottom: { x: 0, y: 1 }, left: { x: -1, y: 0 }, right: { x: 1, y: 0 } };
@@ -233,7 +274,12 @@
         laneIdx.set(n.lane, lanes.length);
         lanes.push({ id: n.lane, name: n.lane == null ? '(unassigned)' : String(n.lane) });
       }
-      return { src: n, id: n.id, type, lane: laneIdx.get(n.lane), w: size.width, h: size.height };
+      // nodeMargin: room to keep free around the symbol (pin labels, side
+      // labels, enclosing regions). It widens the spacing only; ports and the
+      // returned box stay on the symbol itself.
+      const mg = (opt.nodeMargin && opt.nodeMargin(Object.assign({}, n, { type, width: size.width, height: size.height }))) || {};
+      const mx = Math.max(0, mg.x || 0), my = Math.max(0, mg.y || 0);
+      return { src: n, id: n.id, type, lane: laneIdx.get(n.lane), w: size.width, h: size.height, sw: size.width + 2 * mx, sh: size.height + 2 * my };
     });
     const nN = nodes.length, nLanes = lanes.length;
     const nodeIdx = new Map(nodes.map((n, i) => [n.id, i]));
@@ -329,7 +375,7 @@
 
     // ------------------------------------------ 4. long edge splitting --
     // elements: real nodes [0..nN) followed by dummy nodes
-    const el = nodes.map((n, i) => ({ real: i, lane: n.lane, layer: layer[i], w: n.w }));
+    const el = nodes.map((n, i) => ({ real: i, lane: n.lane, layer: layer[i], w: n.sw }));
     const realPerLaneLayer = new Map();
     for (let i = 0; i < nN; i++) {
       const k = ckey(nodes[i].lane, layer[i]);
@@ -818,7 +864,7 @@
 
     // y coordinates
     const rowH = range(nLayers).map(() => 0);
-    for (let v = 0; v < nN; v++) rowH[layer[v]] = Math.max(rowH[layer[v]], nodes[v].h);
+    for (let v = 0; v < nN; v++) rowH[layer[v]] = Math.max(rowH[layer[v]], nodes[v].sh);
     const channelH = range(Math.max(nLayers - 1, 0)).map(l => Math.max(opt.layerGap, (trackCount[l] + 1) * opt.trackSpacing));
     const rowTop = new Float64Array(nLayers), channelTop = new Float64Array(Math.max(nLayers - 1, 0));
     let cy = opt.laneHeaderHeight + opt.topMargin;
@@ -1227,7 +1273,7 @@
   return {
     DEFAULTS, layout, routeEdge, choosePorts, computeMetrics,
     portPoint, edgePolyline, orthogonalize, simplifyPoints,
-    nodeSize, normType, shapeOf, wrapLabel, textWidth, LINE_HEIGHT, FONT_SIZE,
+    nodeSize, setNodeSizer, normType, shapeOf, TYPES, wrapLabel, textWidth, LINE_HEIGHT, FONT_SIZE,
     _assignTracks: assignTracks,
   };
 }));

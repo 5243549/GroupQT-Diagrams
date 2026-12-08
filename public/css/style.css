@@ -86,47 +86,49 @@ main { flex: 1; display: flex; min-height: 0; }
   padding: 6px 10px; border-radius: 6px; pointer-events: none;
 }
 
-/* ---------- SVG ---------- */
-.lane-body { stroke: var(--lane-line); stroke-width: 1; }
-.lane-body.even { fill: var(--lane-a); }
-.lane-body.odd { fill: var(--lane-b); }
-.lane-body.drop { fill: #eaf5ea; }
-.lane-header { fill: var(--lane-header); stroke: var(--lane-line); cursor: grab; }
-.lane-header.selected { fill: #ffe9cc; }
-.lane-title { font-weight: 600; font-size: 14px; pointer-events: none; }
+/* ---------- SVG ----------
+ * The diagram itself is drawn by the PrettyAD renderer (black on white).
+ * Below: page background, invisible hit areas and coloured editing overlays. */
+.lane-body { fill: #fff; stroke: none; }
+.lane-body.drop { fill: #eef7ee; }
+.lane-header { fill: transparent; cursor: grab; }
+.lane-header:hover { fill: rgba(47,111,214,.06); }
+.lane-header.selected { fill: rgba(255,138,0,.14); }
 .lane-btn { cursor: pointer; }
 .lane-btn rect { fill: transparent; }
-.lane-btn text { fill: var(--muted); font-size: 11px; pointer-events: none; }
+.lane-btn text { fill: #9aa3b0; font-size: 10px; pointer-events: none; }
 .lane-btn:hover text { fill: var(--accent); }
 .lane-resize { fill: transparent; cursor: ew-resize; }
 .lane-resize:hover { fill: rgba(47,111,214,.25); }
 .lane-ghost { fill: rgba(47,111,214,.15); stroke: var(--accent); stroke-dasharray: 4 3; pointer-events: none; }
 .lane-insert { stroke: var(--accent); stroke-width: 3; pointer-events: none; }
 
-.edge-line { fill: none; stroke: var(--edge); stroke-width: 1.4; }
-.edge-line.manual { stroke: #5a3fb0; }
+.node-hit, .note-hit { fill: transparent; cursor: move; }
 .edge-hit { fill: none; stroke: transparent; stroke-width: 12; cursor: pointer; }
-.edge.selected .edge-line { stroke: var(--select); stroke-width: 2.2; }
-.edge-label { font-size: 11px; fill: #4b5563; pointer-events: none; paint-order: stroke; stroke: #fff; stroke-width: 3px; }
+.region-hit { fill: none; stroke: transparent; stroke-width: 10; pointer-events: stroke; cursor: pointer; }
+.overlay { pointer-events: none; }
+.overlay .seg-handle, .overlay .connector { pointer-events: all; }
+.sel-box { fill: rgba(255,138,0,.06); stroke: var(--select); stroke-width: 1.6; stroke-dasharray: 5 3; }
+.hover-box { fill: none; stroke: rgba(47,111,214,.55); stroke-width: 1.2; stroke-dasharray: 3 3; }
+.target-box { fill: rgba(42,138,74,.08); stroke: #2a8a4a; stroke-width: 2; }
+.member-box { fill: rgba(255,138,0,.05); stroke: rgba(255,138,0,.6); stroke-width: 1; }
+.sel-region { fill: none; stroke: var(--select); stroke-width: 2.4; stroke-dasharray: 8 4; }
+.sel-edge { fill: none; stroke: var(--select); stroke-width: 3; opacity: .55; stroke-linejoin: round; }
 .seg-handle { fill: #fff; stroke: var(--select); stroke-width: 1.5; cursor: move; }
 .seg-handle.h { cursor: ns-resize; }
 .seg-handle.v { cursor: ew-resize; }
-
-.node { cursor: move; }
-.node .shape-rect { fill: var(--node-fill); stroke: var(--node-stroke); stroke-width: 1.5; }
-.node .shape-diamond { fill: #fff8e1; stroke: #a07800; stroke-width: 1.5; }
-.node .shape-dark { fill: #222; }
-.node .shape-ring { fill: #fff; stroke: #222; stroke-width: 2; }
-.node text { font-size: 13px; pointer-events: none; }
-.node .side-label { font-size: 11px; fill: #374151; }
-.node.selected .shape-rect, .node.selected .shape-diamond, .node.selected .shape-ring { stroke: var(--select); stroke-width: 2.5; }
-.node.selected .shape-dark { fill: #000; stroke: var(--select); stroke-width: 3; }
-.node.connect-target .shape-rect, .node.connect-target .shape-diamond { stroke: #2a8a4a; stroke-width: 3; }
 .connector { fill: #fff; stroke: var(--accent); stroke-width: 2; cursor: crosshair; }
 .connector:hover { fill: var(--accent); }
 .rubber { stroke: var(--accent); stroke-width: 1.5; stroke-dasharray: 5 4; fill: none; pointer-events: none; }
 
 dialog { border: 1px solid var(--border); border-radius: 10px; min-width: 360px; }
+.pa-form { display: flex; flex-direction: column; gap: 6px; width: min(720px, 86vw); }
+.pa-form textarea { width: 100%; font: 12px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; resize: vertical; }
+.pa-form .row.wide { grid-template-columns: 50px 1fr; }
+.pa-form fieldset { border: 1px solid var(--border); border-radius: 6px; display: flex; flex-direction: column; gap: 3px; }
+.error { color: var(--danger); white-space: pre-wrap; min-height: 1em; }
+.pair { display: flex; gap: 4px; }
+.pair input { min-width: 0; }
 dialog h2 { margin-top: 0; font-size: 16px; }
 #saved-list { list-style: none; padding: 0; margin: 0 0 10px; max-height: 50vh; overflow: auto; }
 #saved-list li { display: flex; justify-content: space-between; gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid #eee; }

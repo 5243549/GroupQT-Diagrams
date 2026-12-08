@@ -1,16 +1,30 @@
-# Activity Diagram 自動排版與互動式編輯系統
+# 整合版 Activity Diagram 編輯器（Groups Q & T · Task 2 Stage 1）
 
-UML Activity Diagram（含 Swimlanes）的三個成果：
+這個專案把兩套既有的 Activity Diagram 程式合併成**一個編輯器**：
 
-| 成果 | 內容 | 主要檔案 |
+| 來源 | 原本的強項 | 在整合版中的角色 |
 | --- | --- | --- |
-| 1. Smart Layout Engine | 泳道感知的 Sugiyama 排版：去除迴圈、分層、**泳道順序搜尋**、交叉最小化、座標指定、正交繞線 | `public/js/layout-engine.js` |
-| 2. Interactive Diagram Editor | 拖曳節點、重排泳道、調整泳道寬度、移動箭頭路徑、新增 / 刪除節點、連線、泳道，以及復原 / 重做 | `public/js/editor.js` |
-| 3. Layout Persistence | 以 JSON 儲存完整排版；重新開啟時**還原排版，不重新自動排版** | `public/js/model.js`、`public/js/storage.js`、`server.js` |
+| 靜態渲染器 [pretty-activity-diagrams](https://github.com/julie0128ni/pretty-activity-diagrams)（PrettyAD） | 專業的 UML 外觀：17 種節點符號、pin、物件流、可中斷區域、結構化節點、例外處理、註解；程序代數解析器與結構化排版 | **畫面與匯出**全部由它的 renderer 繪製；程序代數匯入；結構化排版 |
+| 動態編輯器 [Dynamic-Activity-Diagrams-GroupPQT.g](https://github.com/5243549/Dynamic-Activity-Diagrams-GroupPQT.g) | 智慧初始排版（泳道感知 Sugiyama）、互動編輯、儲存 / 重新開啟排版 | **資料模型、排版、編輯操作、儲存** |
+
+整合後只有**一種文件格式**（見「儲存格式」）。專業繪製的 UML 符號可以直接拖曳、連線、改類型、改文字；自動初始排版與排版儲存都保留。這不是兩個程式並排，也不是切換按鈕。
+
+| 功能 | 說明 | 主要檔案 |
+| --- | --- | --- |
+| UML 繪製 | 畫布與匯出（SVG / PNG）都用 PrettyAD renderer：白底黑線、正確的 UML 符號、箭頭停在外框（含 AcceptEvent 的凹口與 pin） | `public/js/pad/*.js`、`public/js/uml-bridge.js` |
+| 互動編輯 | 拖曳節點與註解、重排與調整泳道、移動連線路徑、新增 / 刪除節點、連線、泳道、區域、註解，改 UML 類型、pin、guard、連線類型；復原 / 重做 | `public/js/editor.js`、`public/js/model.js` |
+| 智慧初始排版 | 泳道感知 Sugiyama：去除迴圈、分層、泳道順序搜尋、交叉最小化、正交繞線。排版時保留 pin 標籤與區域需要的空間 | `public/js/layout-engine.js` |
+| 結構化排版 | 由程序代數建立的圖，可改用 PrettyAD 的結構化排版（迴圈、區域、物件流的版面） | `public/js/pad/layout.js` |
+| 程序代數匯入 | 「程序代數…」對話框，或範例選單中的 30 個範例 | `public/js/pad/parser.js`、`builder.js` |
+| 排版儲存 | 以 JSON 儲存完整排版（含區域、pin、註解）；重新開啟時**還原排版，不重新排版** | `public/js/model.js`、`public/js/storage.js`、`server.js` |
+
+剩下的整合問題與未完成功能見 **[docs/integration.md](docs/integration.md)**。
 
 演算法的完整說明與實驗數據請見 **[docs/algorithm.md](docs/algorithm.md)** 與 **[docs/benchmark.md](docs/benchmark.md)**。
 
-![編輯器畫面](docs/images/editor.png)
+![編輯器畫面：圖資料，智慧初始排版](docs/images/editor.png)
+
+![編輯器畫面：程序代數範例，pin 與物件流](docs/images/editor-process-algebra.png)
 
 同一份輸入（泳道順序刻意打亂）：未最佳化的排版 vs. Smart Initial Placement
 
@@ -44,11 +58,15 @@ npm run bench
 node tools/layout-cli.js samples/order-fulfilment.json -o out.json --svg out.svg
 ```
 
+```bash
+node tools/layout-cli.js --pa "i1 . ((i2 . C) alt [ok, no] (i3 . 0)) >> i4 . ◉" --structured --svg out.svg
+```
+
 | 指令 | 用途 |
 | --- | --- |
-| `npm test` | 32 個自動測試（排版不變量、儲存 / 還原、編輯操作） |
+| `npm test` | 43 個自動測試（排版不變量、儲存 / 還原、編輯操作、30 個程序代數範例的整合、區域 / pin / 註解） |
 | `npm run bench` | 比較三種排版變體，結果寫入 `docs/benchmark.md` |
-| `tools/layout-cli.js` | 命令列排版：把其他組的 JSON 轉成已排版的文件（可同時輸出 SVG） |
+| `tools/layout-cli.js` | 命令列排版：把其他組的 JSON 或程序代數（`--pa`）轉成已排版的文件（可同時輸出 UML SVG） |
 
 ## 編輯器操作
 
@@ -60,8 +78,11 @@ node tools/layout-cli.js samples/order-fulfilment.json -o out.json --svg out.svg
 | Move Edge | 點選連線，拖曳線段中間的方形把手：水平段可上下移動，垂直段可左右移動。端點仍然連在節點上（系統會自動插入短的引出線） |
 | Add Node | 「＋節點」後點擊泳道，或在泳道空白處雙擊 |
 | Add Edge | 從節點下方的圓點拖曳到另一個節點，或使用「＋連線」依序點擊起點與終點 |
-| 編輯屬性 | 右側面板：文字、類型、泳道、座標、大小、連線標籤（guard） |
-| Save / Load | 「儲存」（Ctrl+S）、「開啟」、「匯入 / 匯出 JSON」、「匯出 SVG」 |
+| 編輯屬性 | 右側面板：UML 類型（17 種）、文字、物件型別與狀態、joinSpec、pin（每行一個：`in order : Order @left`）、泳道、區域、座標、大小；連線的類型（控制流 / 物件流 / 中斷 / 例外）、guard、限制、名稱、pin |
+| 區域 | 節點面板的「建立可中斷區域 / 建立結構化節點」，其他節點在「區域」欄選擇即可加入；點選區域的虛線邊框可編輯或刪除 |
+| 註解 | 「＋註解」（選取節點時會附加到該節點），可拖曳 |
+| 程序代數 | 「程序代數…」輸入程序代數與互動定義 JSON，選擇結構化排版或智慧排版；由程序代數建立的圖可隨時按「結構化排版」 |
+| Save / Load | 「儲存」（Ctrl+S）、「開啟」、「匯入 / 匯出 JSON」、「匯出 SVG」、「PNG」 |
 | 其他 | 復原 Ctrl+Z、重做 Ctrl+Y、刪除 Delete、方向鍵微調、滾輪縮放、拖曳空白處平移 |
 
 右側的**排版品質指標**會即時顯示交叉數、箭頭穿過節點數、重疊數、彎折數、總線長與跨泳道距離，並與「自動排版當時」的數值並排比較。
@@ -99,7 +120,20 @@ node tools/layout-cli.js samples/order-fulfilment.json -o out.json --svg out.svg
 
 為了方便和其他組的資料整合，系統也接受常見的替代欄位名稱，例如 `swimlanes` / `partitions`、`activities`、`flows` / `transitions`、`source` / `target`、`swimlane` / `partition`、`name` / `text`、`guard`。其他未知的欄位會原封不動保留，例如對應到 ITG 的參考 id。
 
-節點類型（`type`）：`action`（預設）、`initial`、`final`、`decision`、`merge`、`fork`、`join`。
+節點類型（`type`，即 PrettyAD 的 UML 種類）：`action`（預設）、`call`、`accept`、`acceptTime`、`send`、`raise`、`object`、`centralBuffer`、`dataStore`、`initial`、`activityFinal`、`flowFinal`、`connector`、`decision`、`merge`、`fork`、`join`。舊名稱照樣接受，例如 `final` 會對應到 `activityFinal`，`start` 對應到 `initial`。
+
+其他 UML 欄位（都可省略）：
+
+| 物件 | 欄位 |
+| --- | --- |
+| 節點 | `objectType`、`state`（物件節點，顯示為 `name : Type` 與 `[state]`）、`keyword`、`joinSpec`、`orientation`（`vertical`）、`pins: [{ id, name, type, dir: 'in'\|'out', side, role }]`、`interaction`（對應程序代數的互動 id） |
+| 連線 | `kind`：`control`（預設）、`object`、`interrupt`、`exception`；`label` = guard；`constraint`；`name`（例外型別 / 中斷名稱）；`sourcePin`、`targetPin` |
+| `regions` | `[{ id, kind: 'interruptible'\|'structured', label, members: [節點或區域 id] }]`。只存成員，框的大小跟著成員自動計算。連線的端點可以是區域（結構化節點） |
+| `notes` | `[{ id, text, attachTo, x, y }]` |
+
+沒有 `lanes` 的圖會使用一條不顯示的隱含泳道，畫成沒有泳道的圖。
+
+也可以直接匯入 **PrettyAD Diagram Model**（節點有 `kind`、連線有 `source` / `target`）：有座標時保留座標，沒有座標時執行智慧初始排版。
 
 範例輸入檔放在 `samples/`。
 
@@ -108,7 +142,7 @@ node tools/layout-cli.js samples/order-fulfilment.json -o out.json --svg out.svg
 ```json
 {
   "format": "activity-diagram-layout",
-  "version": 1,
+  "version": 2,
   "meta": { "name": "order", "savedAt": "2026-11-27T08:00:00.000Z", "layoutState": "modified" },
   "lanes": [
     { "id": "customer", "name": "Customer", "order": 0, "x": 0, "width": 210, "height": 1270 }
@@ -122,10 +156,16 @@ node tools/layout-cli.js samples/order-fulfilment.json -o out.json --svg out.svg
       "sourcePort": { "side": "bottom", "ratio": 0.5 },
       "targetPort": { "side": "top", "ratio": 0.5 },
       "waypoints": [{ "x": 310, "y": 324 }, { "x": 505, "y": 324 }],
-      "manual": false }
-  ]
+      "manual": false, "kind": "control" }
+  ],
+  "regions": [],
+  "notes": []
 }
 ```
+
+- 版本 2 增加 `regions`、`notes` 與上表的 UML 欄位；版本 1 的檔案照常開啟。
+- 由程序代數建立的圖，`meta.source` 會記錄原始的程序代數與互動定義，供「結構化排版」與之後的 process-algebra 整合使用。
+- 有 pin 的連線，端點由 `sourcePin` / `targetPin` 決定，port 的 `out` 表示端點在節點外框外側的 pin 上。
 
 - `x`、`y` 是節點左上角座標，原點在第一條泳道的左上角。
 - `order` 與 `width` 決定泳道的順序與尺寸；`x` 由兩者推導出來，僅供參考。
@@ -139,6 +179,8 @@ node tools/layout-cli.js samples/order-fulfilment.json -o out.json --svg out.svg
 public/
   index.html             編輯器頁面
   css/style.css
+  js/pad/*.js            PrettyAD 函式庫（靜態渲染器，原封不動複製）：UML 符號、程序代數、結構化排版、renderer
+  js/uml-bridge.js       兩套程式的接合：符號尺寸、文件 → UML 繪圖模型、PrettyAD 模型 → 文件
   js/layout-engine.js    成果 1：排版引擎、A* 避障繞線、品質指標（瀏覽器與 Node 共用）
   js/model.js            資料正規化、儲存 / 還原、所有編輯操作（純函式，可測試）
   js/storage.js          儲存後端：伺服器檔案與 localStorage
